@@ -8,6 +8,79 @@
 
 set -e 
 
+# ------------------------------------------------------------------------------
+# Offline bundle builder (AIRGAP=B). Run it on a CONNECTED Linux amd64 machine; it downloads everything that AIRGAP=Y
+# needs into one directory that you copy to the air-gapped VM (AIRGAP_BUNDLE=<dir>).
+#   rke2/ (tarball, images, checksums, install.sh)  helm/  charts/ (rancher-<ver>.tgz)  manifests/ (local-path)
+#   hauler/ (hauler binary + rancher-airgap.tar.zst with every container image)  uiext/ (optional UI extension chart)
+# Settings: AIRGAP_OUT (default ./airgap-bundle), RKE2_VERSION (default: stable channel), RANCHER_IMAGE_TAG (Prime image tag),
+#   PRIME_SYSTEM_DEFAULT_REGISTRY, UI_EXT_CHART_URL (optional .tgz URL of the UI extension chart),
+#   EXTRA_IMAGES_FILE (one image per line, replaces the built-in list below).
+# ------------------------------------------------------------------------------
+build_airgap_bundle() {
+    local OUT="${AIRGAP_OUT:-$PWD/airgap-bundle}" HELM_BIN CHART REPO URL VF IMGS TAG H RURL f
+    PRIME_SYSTEM_DEFAULT_REGISTRY="${PRIME_SYSTEM_DEFAULT_REGISTRY:-stgregistry.suse.com}"
+    mkdir -p "$OUT"/{rke2,helm,charts,hauler,manifests,uiext}
+    for f in curl zstd tar; do command -v "$f" >/dev/null || { echo "ERROR: missing tool: $f"; exit 1; }; done
+    RKE2_VERSION="${RKE2_VERSION:-$(curl -fsS https://update.rke2.io/v1-release/channels/stable -o /dev/null -w '%{url_effective}' -L | sed 's#.*/##')}"
+
+    echo "==> RKE2 ${RKE2_VERSION}"
+    RURL="https://github.com/rancher/rke2/releases/download/${RKE2_VERSION//+/%2B}"
+    for f in rke2.linux-amd64.tar.gz rke2-images.linux-amd64.tar.zst sha256sum-amd64.txt; do curl -fL --retry 6 --retry-delay 15 --retry-all-errors -o "$OUT/rke2/$f" "$RURL/$f"; done
+    curl -fsSL --retry 6 --retry-delay 15 --retry-all-errors -o "$OUT/rke2/install.sh" https://get.rke2.io; chmod +x "$OUT/rke2/install.sh"
+    ( cd "$OUT/rke2" && grep -E " (rke2.linux-amd64.tar.gz|rke2-images.linux-amd64.tar.zst)$" sha256sum-amd64.txt | sha256sum -c - )
+    echo "$RKE2_VERSION" > "$OUT/rke2/VERSION"
+
+    echo "==> helm"
+    local HELM_VER; HELM_VER="$(curl -fsSL --retry 6 --retry-all-errors https://get.helm.sh/helm-latest-version | tr -d '[:space:]')"
+    curl -fL --retry 6 --retry-delay 15 --retry-all-errors -o "$OUT/helm/helm-${HELM_VER}-linux-amd64.tar.gz" "https://get.helm.sh/helm-${HELM_VER}-linux-amd64.tar.gz"
+    if command -v helm >/dev/null; then HELM_BIN=helm; else tar -xzf "$OUT/helm/helm-${HELM_VER}-linux-amd64.tar.gz" -C /tmp linux-amd64/helm; HELM_BIN=/tmp/linux-amd64/helm; fi
+
+    echo "==> Rancher chart"
+    if [ "$RANCHER_EDITION" = prime ]; then REPO=rancher-prime; URL=https://charts.rancher.com/server-charts/prime
+    elif [ "$RANCHER_CHANNEL" = stable ]; then REPO=rancher-latest; URL=https://releases.rancher.com/server-charts/latest
+    else REPO=rancher-alpha; URL=https://releases.rancher.com/server-charts/alpha; fi
+    "$HELM_BIN" repo add "$REPO" "$URL" >/dev/null; "$HELM_BIN" repo update >/dev/null
+    VF=""; [ -n "${VERSION:-}" ] && VF="--version $VERSION"; [ "$RANCHER_CHANNEL" = alpha ] && VF="$VF --devel"
+    "$HELM_BIN" pull "$REPO/rancher" $VF -d "$OUT/charts"
+    CHART="$(ls "$OUT"/charts/rancher-*.tgz | head -1)"; echo "    $CHART"
+
+    echo "==> local-path StorageClass manifest"
+    curl -fsSL --retry 6 --retry-delay 15 --retry-all-errors -o "$OUT/manifests/local-path-storage.yaml" https://raw.githubusercontent.com/rancher/local-path-provisioner/master/deploy/local-path-storage.yaml
+
+    echo "==> image list"
+    IMGS="$(mktemp)"
+    TAG="${RANCHER_IMAGE_TAG:-$("$HELM_BIN" show chart "$CHART" | awk '/^appVersion:/{print $2}')}"
+    echo "${PRIME_SYSTEM_DEFAULT_REGISTRY}/rancher/rancher-server:${TAG}" >> "$IMGS"
+    if [ -n "${EXTRA_IMAGES_FILE:-}" ]; then grep -vE '^\s*(#|$)' "$EXTRA_IMAGES_FILE" >> "$IMGS"; else cat >> "$IMGS" <<'IMAGES'
+stgregistry.suse.com/rancher/rancher-assets:v2.16-20261216T0118Z
+stgregistry.suse.com/rancher/rancher-webhook:v0.12.3
+stgregistry.suse.com/rancher/fleet:v0.17.1
+stgregistry.suse.com/rancher/fleet-agent:v0.17.1
+stgregistry.suse.com/rancher/shell:v0.9.2
+stgregistry.suse.com/rancher/system-upgrade-controller:v0.21.1
+stgregistry.suse.com/rancher/scc-operator:v0.5.5
+stgregistry.suse.com/rancher/turtles:v0.28.1
+stgregistry.suse.com/rancher/cluster-api-controller:v1.14.4_turtles.3
+docker.io/rancher/local-path-provisioner:v0.0.39
+docker.io/library/busybox:latest
+IMAGES
+    fi
+    sort -u "$IMGS" -o "$IMGS"; sed 's/^/    /' "$IMGS"
+
+    echo "==> hauler store (all images into one archive)"
+    # same installer the upstream air-gap workflow uses (installs /usr/local/bin/hauler, needs sudo)
+    command -v hauler >/dev/null || { curl -fsSL --retry 6 --retry-delay 20 --retry-all-errors -o /tmp/get-hauler.sh https://get.hauler.dev && sudo bash /tmp/get-hauler.sh; }
+    cp "$(command -v hauler)" "$OUT/hauler/hauler"; hauler version
+    H="$OUT/hauler/hauler"; export HAULER_STORE_DIR="$OUT/hauler/store"; rm -rf "$HAULER_STORE_DIR"
+    while read -r f; do echo "    add $f"; "$H" store add image "$f" --platform linux/amd64; done < "$IMGS"
+    ( cd "$OUT/hauler" && "$H" store save --filename rancher-airgap.tar.zst )
+    rm -rf "$HAULER_STORE_DIR"
+
+    if [ -n "${UI_EXT_CHART_URL:-}" ]; then echo "==> UI extension chart"; curl -fL --retry 5 --retry-delay 10 --retry-all-errors -o "$OUT/uiext/$(basename "$UI_EXT_CHART_URL")" "$UI_EXT_CHART_URL"; fi
+    du -sh "$OUT"; echo "Bundle ready: $OUT -> copy it to the air-gapped VM, then run: AIRGAP=Y AIRGAP_BUNDLE=<dir> ./install_rancher.sh"
+}
+
 # --- [STEP 0] Initial Setup Questions ---
 echo "=================================================="
 echo " [STEP 0] Initial Setup Questions"
@@ -15,7 +88,7 @@ echo "=================================================="
 
 # Every question below can be preset through an environment variable, which makes
 # unattended runs possible, e.g.:
-#   EDITION=prime PLATFORM=rke2 CHANNEL_INPUT=a VERSION= RUN_PREINSTALL=Y ./install_rancher.sh
+#   EDITION=prime PLATFORM=rke2 CHANNEL_INPUT=a VERSION= RUN_PREINSTALL=Y INSTALL_CERT_MANAGER=N ./install_rancher.sh
 # A variable that is set (even to an empty string) is not asked again.
 
 # Q0: Choose Rancher edition (Prime is the default)
@@ -52,9 +125,51 @@ while true; do
     esac
 done
 
+# Q1b: Air-gapped install from the very first step (default: N = normal, online install)
+#   Y = the machine has NO internet from now on: RKE2, Helm, Rancher and every container image come from a bundle that
+#       AIRGAP=B created on a connected machine (AIRGAP_BUNDLE=<dir>). A private registry (hauler) is
+#       started on the node and containerd mirrors are written before RKE2 starts. Needs PLATFORM=rke2, Prime edition.
+if [ -z "${AIRGAP+x}" ]; then
+    read -p ">> Air-gapped install (no internet; everything comes from an offline bundle)? (Y/N, or B = only BUILD the offline bundle on this connected machine) [default: N]: " AIRGAP
+fi
+AIRGAP="${AIRGAP:-N}"
+if [[ "$AIRGAP" =~ ^[Bb] ]]; then
+    AIRGAP=build
+elif [[ "$AIRGAP" =~ ^([Yy]|[Yy][Ee][Ss])$ ]]; then
+    AIRGAP=true
+    if [ "$PLATFORM" != "rke2" ]; then echo "ERROR: AIRGAP=Y supports PLATFORM=rke2 only (got '$PLATFORM')."; exit 1; fi
+    if [[ "$RANCHER_EDITION" != "prime" ]]; then echo "ERROR: AIRGAP=Y supports the Prime edition only."; exit 1; fi
+    if [ -z "${AIRGAP_BUNDLE:-}" ]; then read -p ">> Path of the offline bundle directory (from build_airgap_bundle.sh): " AIRGAP_BUNDLE; fi
+    AIRGAP_BUNDLE="$(cd "$AIRGAP_BUNDLE" 2>/dev/null && pwd)" || { echo "ERROR: AIRGAP_BUNDLE directory not found."; exit 1; }
+    for f in rke2/rke2.linux-amd64.tar.gz rke2/rke2-images.linux-amd64.tar.zst rke2/install.sh hauler/hauler hauler/rancher-airgap.tar.zst manifests/local-path-storage.yaml; do
+        [ -e "$AIRGAP_BUNDLE/$f" ] || { echo "ERROR: bundle is incomplete, missing $f"; exit 1; }
+    done
+    ls "$AIRGAP_BUNDLE"/charts/rancher-*.tgz >/dev/null 2>&1 || { echo "ERROR: bundle has no charts/rancher-*.tgz"; exit 1; }
+    AIRGAP_REGISTRY_PORT="${AIRGAP_REGISTRY_PORT:-5000}"
+    # The VM is cut off from the internet by iptables (default). Only this one IP may still reach the VM (ssh, Rancher UI):
+    # by default the address you are connected from (SSH_CONNECTION). AIRGAP_ISOLATE=N leaves the network alone.
+    AIRGAP_ISOLATE="${AIRGAP_ISOLATE:-Y}"
+    if [[ "$AIRGAP_ISOLATE" =~ ^[Yy] ]]; then
+        AIRGAP_ALLOW_IP="${AIRGAP_ALLOW_IP:-${SSH_CONNECTION%% *}}"
+        if [ -z "$AIRGAP_ALLOW_IP" ]; then read -p ">> The ONLY IP that may still connect to this VM (e.g. your workstation): " AIRGAP_ALLOW_IP; fi
+        [ -n "$AIRGAP_ALLOW_IP" ] || { echo "ERROR: AIRGAP_ALLOW_IP is needed to isolate the VM."; exit 1; }
+    fi
+    # Nothing can be built or published without internet; a UI extension chart in the bundle is installed in STEP 8.
+    [[ "${BUILD_UI_EXT:-N}" =~ ^[Yy]$ ]] && echo "--> AIRGAP=Y: building/publishing the UI extension needs internet; will install uiext/*.tgz from the bundle instead."
+    BUILD_UI_EXT=N
+else
+    AIRGAP=false
+fi
+
 # Q3: Choose Version
 if [ -z "${VERSION+x}" ]; then
     read -p ">> Enter Rancher version (blank for latest ${RANCHER_CHANNEL}): " VERSION
+fi
+
+if [ "$AIRGAP" = "build" ]; then
+    [[ "$RANCHER_EDITION" == "prime" ]] || { echo "ERROR: the offline bundle supports the Prime edition only."; exit 1; }
+    build_airgap_bundle
+    exit 0
 fi
 
 # Q4: SBOM Scanner Pre-install
@@ -62,6 +177,14 @@ if [ -z "${RUN_PREINSTALL+x}" ]; then
     read -p ">> Enable SBOMScanner pre-install (StorageClass)? (Y/N) [default: Y]: " RUN_PREINSTALL
 fi
 RUN_PREINSTALL="${RUN_PREINSTALL:-Y}"
+
+# Q4b: cert-manager (Rancher needs it only for its default generated certificate; the SBOMScanner install wizard installs
+# its own cert-manager, so by default we do NOT install one and give Rancher a self-signed certificate instead)
+if [ -z "${INSTALL_CERT_MANAGER+x}" ]; then
+    read -p ">> Install cert-manager now? (Y/Yes or N) [default: N]: " INSTALL_CERT_MANAGER
+fi
+INSTALL_CERT_MANAGER="${INSTALL_CERT_MANAGER:-N}"
+if [[ "$INSTALL_CERT_MANAGER" =~ ^([Yy]|[Yy][Ee][Ss])$ ]]; then WITH_CERT_MANAGER=true; else WITH_CERT_MANAGER=false; fi
 
 # Q5: Build and install the SBOMScanner UI extension
 if [ -z "${BUILD_UI_EXT+x}" ]; then
@@ -101,6 +224,36 @@ echo -e "\nStarting deployment of $PLATFORM with Rancher $RANCHER_EDITION ($RANC
 echo "=================================================="
 echo " [STEP 1] Installing $PLATFORM Infrastructure"
 echo "=================================================="
+if [ "$AIRGAP" = "true" ] && [[ "$AIRGAP_ISOLATE" =~ ^[Yy] ]]; then
+    echo "--> AIRGAP: cutting this VM off from the network. Only ${AIRGAP_ALLOW_IP} (and the node/pod networks) stay allowed."
+    AG_NODE="$(ip -4 route get 1.1.1.1 2>/dev/null | grep -oP '(?<=src\s)\d+(\.\d+){3}' | head -1)"
+    [ -n "$AG_NODE" ] || AG_NODE="$(ip -4 addr show scope global | grep -oP '(?<=inet\s)\d+(\.\d+){3}' | head -n 1)"
+    sudo tee /usr/local/sbin/airgap-firewall.sh >/dev/null <<'FWEOF'
+#!/bin/bash
+# usage: airgap-firewall.sh on <ALLOWED_IP> <NODE_IP> | off      (rules are not persistent: a reboot also removes them)
+off(){ iptables -D INPUT -j AIRGAP-IN 2>/dev/null; iptables -D OUTPUT -j AIRGAP-OUT 2>/dev/null; iptables -D FORWARD -j AIRGAP-FWD 2>/dev/null
+ for c in IN OUT FWD; do iptables -F AIRGAP-$c 2>/dev/null; iptables -X AIRGAP-$c 2>/dev/null; done; echo OFF; }
+if [ "$1" = off ]; then off; exit 0; fi
+ALLOW=$2; NODE=$3; off >/dev/null
+for c in IN OUT FWD; do iptables -N AIRGAP-$c; done
+A(){ iptables -A "$@"; }
+A AIRGAP-IN -i lo -j ACCEPT; A AIRGAP-IN -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+A AIRGAP-IN -s $ALLOW -j ACCEPT; A AIRGAP-IN -s $NODE -j ACCEPT; A AIRGAP-IN -s 10.42.0.0/16 -j ACCEPT; A AIRGAP-IN -s 10.43.0.0/16 -j ACCEPT; A AIRGAP-IN -j DROP
+A AIRGAP-OUT -o lo -j ACCEPT; A AIRGAP-OUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+A AIRGAP-OUT -d $ALLOW -j ACCEPT; A AIRGAP-OUT -d $NODE -j ACCEPT; A AIRGAP-OUT -d 10.42.0.0/16 -j ACCEPT; A AIRGAP-OUT -d 10.43.0.0/16 -j ACCEPT; A AIRGAP-OUT -j REJECT
+A AIRGAP-FWD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+A AIRGAP-FWD -s $ALLOW -j ACCEPT; A AIRGAP-FWD -s $NODE -j ACCEPT
+A AIRGAP-FWD -s 10.42.0.0/16 -d 10.42.0.0/16 -j ACCEPT; A AIRGAP-FWD -s 10.42.0.0/16 -d 10.43.0.0/16 -j ACCEPT
+A AIRGAP-FWD -s 10.42.0.0/16 -d $NODE -j ACCEPT; A AIRGAP-FWD -s 10.42.0.0/16 -d $ALLOW -j ACCEPT; A AIRGAP-FWD -j REJECT
+iptables -I INPUT 1 -j AIRGAP-IN; iptables -I OUTPUT 1 -j AIRGAP-OUT; iptables -I FORWARD 1 -j AIRGAP-FWD
+echo ON
+FWEOF
+    sudo chmod 755 /usr/local/sbin/airgap-firewall.sh
+    sudo /usr/local/sbin/airgap-firewall.sh on "$AIRGAP_ALLOW_IP" "$AG_NODE"
+    if curl -s -m 8 -o /dev/null https://github.com; then echo "ERROR: the VM can still reach the internet; air-gap isolation failed."; exit 1; fi
+    echo "--> Isolated (github.com unreachable). Remove with: sudo /usr/local/sbin/airgap-firewall.sh off   (or reboot the VM)"
+fi
+
 if [[ "$PLATFORM" == "existing" ]]; then
     # Reuse a cluster that is already running (e.g. Rancher Desktop). Nothing is installed here.
     # Use a throw-away kubeconfig so the user's global current-context is never changed.
@@ -121,8 +274,45 @@ elif [[ "$PLATFORM" == "k3s" ]]; then
 else
     SERVICE_NAME="rke2-server"
     if ! systemctl is-active --quiet "$SERVICE_NAME"; then
-        echo "--> Running RKE2 installation script..."
-        curl -sfL https://get.rke2.io | sudo sh -
+        if [ "$AIRGAP" = "true" ]; then
+            echo "--> AIRGAP: installing RKE2 from the bundle and starting the private registry first..."
+            # 1) hauler binary + registry (all images of the bundle), as a systemd service
+            sudo install -m 755 "$AIRGAP_BUNDLE/hauler/hauler" /usr/local/bin/hauler
+            sudo mkdir -p /var/lib/rancher-airgap/store
+            sudo /usr/local/bin/hauler store load --filename "$AIRGAP_BUNDLE/hauler/rancher-airgap.tar.zst" --store /var/lib/rancher-airgap/store
+            sudo tee /etc/systemd/system/hauler-registry.service >/dev/null <<UNIT
+[Unit]
+Description=Hauler air-gap registry
+After=network.target
+[Service]
+ExecStart=/usr/local/bin/hauler store serve registry --store /var/lib/rancher-airgap/store --port ${AIRGAP_REGISTRY_PORT}
+Restart=always
+[Install]
+WantedBy=multi-user.target
+UNIT
+            sudo systemctl daemon-reload; sudo systemctl enable --now hauler-registry
+            for i in $(seq 1 30); do curl -sf "http://127.0.0.1:${AIRGAP_REGISTRY_PORT}/v2/" >/dev/null && break; sleep 2; done
+            curl -sf "http://127.0.0.1:${AIRGAP_REGISTRY_PORT}/v2/" >/dev/null || { echo "ERROR: private registry did not start"; exit 1; }
+            # 2) containerd mirrors; hauler stores images without the registry host name, so the paths match as they are
+            sudo mkdir -p /etc/rancher/rke2 /var/lib/rancher/rke2/agent/images
+            sudo tee /etc/rancher/rke2/registries.yaml >/dev/null <<REG
+mirrors:
+  docker.io:
+    endpoint: ["http://127.0.0.1:${AIRGAP_REGISTRY_PORT}"]
+  ${PRIME_SYSTEM_DEFAULT_REGISTRY:-stgregistry.suse.com}:
+    endpoint: ["http://127.0.0.1:${AIRGAP_REGISTRY_PORT}"]
+REG
+            # 3) RKE2 itself, with its own images, from files
+            sudo cp "$AIRGAP_BUNDLE/rke2/rke2-images.linux-amd64.tar.zst" /var/lib/rancher/rke2/agent/images/
+            sudo env INSTALL_RKE2_ARTIFACT_PATH="$AIRGAP_BUNDLE/rke2" INSTALL_RKE2_VERSION="$(cat "$AIRGAP_BUNDLE/rke2/VERSION" 2>/dev/null)" \
+                sh "$AIRGAP_BUNDLE/rke2/install.sh"
+        else
+            echo "--> Running RKE2 installation script..."
+            curl -sfL https://get.rke2.io | sudo sh -
+        fi
+        # let the non-root user that runs this script read the kubeconfig (helm/kubectl below run as that user)
+        sudo mkdir -p /etc/rancher/rke2
+        grep -qs write-kubeconfig-mode /etc/rancher/rke2/config.yaml || echo 'write-kubeconfig-mode: "0644"' | sudo tee -a /etc/rancher/rke2/config.yaml >/dev/null
         echo "--> Enabling and starting RKE2 service..."
         sudo systemctl enable --now "$SERVICE_NAME"
     else
@@ -134,6 +324,7 @@ if [[ "$PLATFORM" != "existing" ]]; then
     echo "--> Waiting for ${SERVICE_NAME} to become active..."
     until sudo systemctl is-active --quiet "${SERVICE_NAME}"; do sleep 5; done
     echo "--> SUCCESS: ${SERVICE_NAME} is active."
+    if [ "$AIRGAP" = "true" ] && [[ "$AIRGAP_ISOLATE" =~ ^[Yy] ]]; then sudo /usr/local/sbin/airgap-firewall.sh on "$AIRGAP_ALLOW_IP" "$AG_NODE"; fi
 fi
 
 # --- [STEP 2] Configure Shell Environment ---
@@ -173,7 +364,11 @@ fi
 echo -e "\n=================================================="
 echo " [STEP 3] Installing Helm Binary"
 echo "=================================================="
-if ! command -v helm &> /dev/null; then
+if ! command -v helm &> /dev/null && [ "$AIRGAP" = "true" ]; then
+    echo "--> AIRGAP: installing Helm from the bundle..."
+    HELM_TMP="$(mktemp -d)"; tar -xzf "$AIRGAP_BUNDLE"/helm/helm-*-linux-amd64.tar.gz -C "$HELM_TMP"
+    sudo install -m 755 "$HELM_TMP/linux-amd64/helm" /usr/local/bin/helm; rm -rf "$HELM_TMP"
+elif ! command -v helm &> /dev/null; then
     echo "--> Downloading and installing Helm..."
     curl -fsSL -o get_helm.sh https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3
     chmod 700 get_helm.sh && ./get_helm.sh && rm get_helm.sh
@@ -181,11 +376,13 @@ else
     echo "--> Helm is already installed: $(helm version --short)"
 fi
 
-# --- [STEP 4] Install Cert-Manager ---
+# --- [STEP 4] Install Cert-Manager (optional, default: skipped) ---
 echo -e "\n=================================================="
 echo " [STEP 4] Deploying Cert-Manager"
 echo "=================================================="
-if ! helm list -n cert-manager | grep -q "cert-manager"; then
+if [ "$WITH_CERT_MANAGER" != "true" ]; then
+    echo "--> Skipped (INSTALL_CERT_MANAGER=${INSTALL_CERT_MANAGER}); Rancher will use a self-signed certificate. The SBOMScanner wizard installs cert-manager itself."
+elif ! helm list -n cert-manager | grep -q "cert-manager"; then
     echo "--> Adding Jetstack repo and installing cert-manager..."
     helm repo add jetstack https://charts.jetstack.io
     helm repo update
@@ -226,26 +423,48 @@ fi
 HOSTNAME="${RANCHER_HOSTNAME:-$HOSTNAME}"
 
 if ! helm list -n cattle-system | grep -q "rancher"; then
-    echo "--> Adding Rancher $RANCHER_EDITION ($RANCHER_CHANNEL) repo: $REPO_URL"
-    helm repo add "$REPO_NAME" "$REPO_URL"
-    helm repo update
-    
     VERSION_FLAG=""; [ -n "$VERSION" ] && VERSION_FLAG="--version $VERSION"
     DEVEL_FLAG=""; [ "$RANCHER_CHANNEL" == "alpha" ] && DEVEL_FLAG="--devel"
+    RANCHER_CHART="${REPO_NAME}/rancher"
+    if [ "$AIRGAP" = "true" ]; then
+        # chart from the bundle; the system charts are bundled in the image (no GitHub), images come from the mirror
+        RANCHER_CHART="$(ls "$AIRGAP_BUNDLE"/charts/rancher-*.tgz | head -1)"
+        VERSION_FLAG=""; DEVEL_FLAG=""
+        EXTRA_HELM_SET="${EXTRA_HELM_SET} --set useBundledSystemChart=true"
+        echo "--> AIRGAP: using chart $RANCHER_CHART"
+    else
+        echo "--> Adding Rancher $RANCHER_EDITION ($RANCHER_CHANNEL) repo: $REPO_URL"
+        helm repo add "$REPO_NAME" "$REPO_URL"
+        helm repo update
+    fi
 
     echo "--> Creating cattle-system namespace..."
     kubectl create namespace cattle-system --dry-run=client -o yaml | kubectl apply -f -
+
+    TLS_SET=""
+    if [ "$WITH_CERT_MANAGER" != "true" ]; then
+        echo "--> No cert-manager: creating a self-signed CA + certificate for ${HOSTNAME}"
+        TLS_DIR="$(mktemp -d)"
+        openssl req -x509 -newkey rsa:2048 -nodes -days 825 -keyout "$TLS_DIR/ca.key" -out "$TLS_DIR/ca.crt" -subj "/CN=rancher-selfsigned-ca" 2>/dev/null
+        printf "[req]\ndistinguished_name=dn\nreq_extensions=v3\nprompt=no\n[dn]\nCN=%s\n[v3]\nsubjectAltName=DNS:%s\n" "$HOSTNAME" "$HOSTNAME" > "$TLS_DIR/san.cnf"
+        openssl req -newkey rsa:2048 -nodes -keyout "$TLS_DIR/tls.key" -out "$TLS_DIR/tls.csr" -config "$TLS_DIR/san.cnf" 2>/dev/null
+        openssl x509 -req -in "$TLS_DIR/tls.csr" -CA "$TLS_DIR/ca.crt" -CAkey "$TLS_DIR/ca.key" -CAcreateserial -out "$TLS_DIR/tls.crt" -days 825 -extensions v3 -extfile "$TLS_DIR/san.cnf" 2>/dev/null
+        kubectl -n cattle-system create secret tls tls-rancher-ingress --cert="$TLS_DIR/tls.crt" --key="$TLS_DIR/tls.key" --dry-run=client -o yaml | kubectl apply -f -
+        kubectl -n cattle-system create secret generic tls-ca --from-file=cacerts.pem="$TLS_DIR/ca.crt" --dry-run=client -o yaml | kubectl apply -f -
+        rm -rf "$TLS_DIR"
+        TLS_SET="--set ingress.tls.source=secret --set privateCA=true"
+    fi
 
     echo "--> Sleep 30s for ingress to activate"
     sleep 30
     
     echo "--> Starting Rancher Helm installation..."
-    helm install rancher "${REPO_NAME}/rancher" \
+    helm install rancher "$RANCHER_CHART" \
       --namespace cattle-system \
       --set hostname="$HOSTNAME" \
       --set bootstrapPassword="admin" \
       --set replicas=1 \
-      $EXTRA_HELM_SET ${RANCHER_HELM_ARGS:-} \
+      $TLS_SET $EXTRA_HELM_SET ${RANCHER_HELM_ARGS:-} \
       $VERSION_FLAG $DEVEL_FLAG
 
     echo "--> Waiting for Rancher pods to be Ready (this may take 2-5 mins)..."
@@ -280,7 +499,8 @@ echo "=================================================="
 if [[ "$RUN_PREINSTALL" =~ ^[Yy]$ ]]; then
     if ! kubectl get sc | grep -q "local-path"; then
         echo "--> Applying Local Path Provisioner..."
-        kubectl apply -f https://raw.githubusercontent.com/rancher/local-path-provisioner/master/deploy/local-path-storage.yaml
+        if [ "$AIRGAP" = "true" ]; then kubectl apply -f "$AIRGAP_BUNDLE/manifests/local-path-storage.yaml"
+        else kubectl apply -f https://raw.githubusercontent.com/rancher/local-path-provisioner/master/deploy/local-path-storage.yaml; fi
         echo "--> Setting local-path as Default StorageClass..."
         kubectl annotate sc local-path storageclass.kubernetes.io/is-default-class="true" --overwrite
     else
@@ -513,12 +733,37 @@ EOF
                 kubectl delete uiplugin "$UI_EXT_PKG" -n cattle-ui-plugin-system
             fi
             echo "--> Installing ${UI_EXT_PKG} ${UI_EXT_BUILT_VERSION} from the repository..."
-            helm upgrade --install "$UI_EXT_PKG" \
-                "https://raw.githubusercontent.com/${UI_EXT_FORK}/${UI_EXT_PUBLISH_BRANCH}/assets/${UI_EXT_PKG}/${UI_EXT_PKG}-${UI_EXT_BUILT_VERSION}.tgz" \
-                --namespace cattle-ui-plugin-system --create-namespace --wait --timeout 5m
-            UI_EXT_INSTALLED="Y"
+            # raw.githubusercontent.com can answer 503 for a while right after the push: retry
+            UI_EXT_INSTALLED="N"
+            for attempt in 1 2 3 4 5 6; do
+                if helm upgrade --install "$UI_EXT_PKG" \
+                    "https://raw.githubusercontent.com/${UI_EXT_FORK}/${UI_EXT_PUBLISH_BRANCH}/assets/${UI_EXT_PKG}/${UI_EXT_PKG}-${UI_EXT_BUILT_VERSION}.tgz" \
+                    --namespace cattle-ui-plugin-system --create-namespace --wait --timeout 5m; then
+                    UI_EXT_INSTALLED="Y"; break
+                fi
+                echo "--> Install attempt ${attempt} failed, retrying in 30s..."; sleep 30
+            done
+            [ "$UI_EXT_INSTALLED" = "Y" ] || echo "!! Could not install ${UI_EXT_PKG} after 6 attempts; run the helm upgrade --install command above manually."
         fi
     fi
+fi
+
+# --- [AIRGAP] put the isolation rules back on top ---
+# kube-proxy inserts its own jumps (KUBE-FORWARD accepts DNATed NodePort traffic) at the top of INPUT/FORWARD after the
+# rules above were created; re-applying them makes sure only ${AIRGAP_ALLOW_IP} can reach the VM and the NodePorts.
+if [ "$AIRGAP" = "true" ] && [[ "$AIRGAP_ISOLATE" =~ ^[Yy] ]]; then
+    sudo /usr/local/sbin/airgap-firewall.sh on "$AIRGAP_ALLOW_IP" "$AG_NODE"
+fi
+
+# --- [STEP 8 / AIRGAP] UI extension chart from the bundle (if the bundle has one) ---
+if [ "$AIRGAP" = "true" ] && ls "$AIRGAP_BUNDLE"/uiext/*.tgz >/dev/null 2>&1; then
+    echo -e "\n=================================================="
+    echo " [STEP 8] Installing the SBOMScanner UI extension from the bundle"
+    echo "=================================================="
+    UI_EXT_TGZ="$(ls "$AIRGAP_BUNDLE"/uiext/*.tgz | head -1)"
+    UI_EXT_NAME="$(basename "$UI_EXT_TGZ" | sed -E 's/-[0-9]+\.[0-9]+\.[0-9]+.*\.tgz$//')"
+    helm upgrade --install "$UI_EXT_NAME" "$UI_EXT_TGZ" --namespace cattle-ui-plugin-system --create-namespace --wait --timeout 5m \
+        || echo "!! UI extension install failed; check the pod in cattle-ui-plugin-system."
 fi
 
 echo -e "\n=================================================="
